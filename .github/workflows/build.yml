@@ -1,0 +1,136 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write # publicar o APK em Releases (o app avisa a atualização por lá)
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      # ccache: o que já foi compilado não é compilado de novo no próximo build
+      CCACHE_DIR: /home/runner/.ccache
+      CCACHE_MAXSIZE: 6G
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+
+    steps:
+      - name: Liberar espaço
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /usr/local/share/powershell /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/miniconda /opt/az
+          sudo docker image prune -af >/dev/null || true
+          df -h /
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Chave de assinatura (sempre a mesma)
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            git config user.name github-actions
+            git config user.email github-actions@users.noreply.github.com
+            git add -f debug.keystore
+            git commit -m "chave de assinatura do APK [skip ci]"
+            git push || (git pull --rebase && git push)
+          fi
+          mkdir -p ~/.android
+          cp debug.keystore ~/.android/debug.keystore
+
+      - name: Extrair o zip do projeto
+        run: |
+          ZIP=""
+          while IFS= read -r f; do
+            case "$f" in */*) continue ;; esac
+            if [ -f "$f" ] && unzip -l "$f" | grep -q 'fetch-emulatorjs\.sh'; then ZIP="$f"; break; fi
+          done < <(git -c core.quotePath=false log --diff-filter=AMR --name-only --pretty=format: -- '*.zip')
+          if [ -n "$ZIP" ]; then
+            echo "::notice::Compilando $ZIP"
+            TMP=$(mktemp -d)
+            unzip -q "$ZIP" -d "$TMP"
+            DIR=$(dirname "$(find "$TMP" -name fetch-emulatorjs.sh -print -quit)")
+            rm -rf app native ./*-lib
+            cp -a "$DIR"/. .
+          elif [ ! -f fetch-emulatorjs.sh ]; then
+            echo "::error::Envie o zip do projeto na raiz do repositório."
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Ferramentas
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ccache ninja-build pkg-config p7zip-full jq
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null || true
+          "$SDKM" "cmake;3.31.6" >/dev/null || true
+
+      - name: Recuperar o que já foi compilado
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            /home/runner/.ccache
+            /home/runner/.cache/vcpkg/archives
+          key: nativo-${{ github.run_id }}
+          restore-keys: nativo-
+
+      # núcleos, Dolphin, Vita3K (com o vcpkg) e EmulatorJS; também instala o Gradle 9.6.1
+      - name: Baixar e preparar os emuladores
+        run: bash fetch-emulatorjs.sh
+
+      - name: Módulo Rust (opcional)
+        continue-on-error: true
+        run: |
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+          cd native
+          cargo ndk -t arm64-v8a -o ../app/src/main/jniLibs build --release
+
+      # para antes do limite de 6 h para o cache ser salvo; rodar de novo continua de onde parou
+      - name: Compilar o APK
+        timeout-minutes: 290
+        run: gradle :app:assembleRelease --no-daemon --stacktrace --max-workers=2
+
+      - name: Guardar o que foi compilado
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            /home/runner/.ccache
+            /home/runner/.cache/vcpkg/archives
+          key: nativo-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Separar o APK
+        run: cp app/build/outputs/apk/release/app-release.apk EmuMobileSoul.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: EmuMobileSoul-apk
+          path: EmuMobileSoul.apk
+          if-no-files-found: error
+
+      - name: Publicar em Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSAO=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts)
+          gh release create "build-${{ github.run_number }}" EmuMobileSoul.apk \
+            --target "$(git rev-parse HEAD)" --title "$VERSAO" --notes "Build ${{ github.run_number }}"
